@@ -1,0 +1,29 @@
+# Build & deployment outputs
+qt_app/build/
+qt_app/dist/
+build/
+dist/
+out/
+
+# Auto-fetched upstream LimeSuite (cloned & patched by qt_app/build.bat)
+qt_app/third_party/LimeSuite/
+
+# IDE & editor files
+.vscode/
+.idea/
+*.user
+*.user.*
+CMakeUserPresets.json
+
+# Python & OS clutter
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+
+# Local test media files (large videos)
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.wmv

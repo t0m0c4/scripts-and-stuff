@@ -1,0 +1,330 @@
+diff --git a/src/ConnectionFTDI/CMakeLists.txt b/src/ConnectionFTDI/CMakeLists.txt
+index 6693fef..a58d25a 100644
+--- a/src/ConnectionFTDI/CMakeLists.txt
++++ b/src/ConnectionFTDI/CMakeLists.txt
+@@ -6,27 +6,32 @@ set(THIS_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/ConnectionFTDI)
+ 
+ if(WIN32)
+     set(USB_FOUND TRUE)
+-    set(USB_INCLUDE_DIRS  ${THIS_SOURCE_DIR}/FTD3XXLibrary)
+-
+-    #library directory based on x64 vs x86
+-    if (CMAKE_SIZEOF_VOID_P EQUAL 8)
+-        set(FTD3XX_LIB_DIR ${USB_INCLUDE_DIRS}/x64)
++    if (DEFINED FTD3XX_WU_DIR AND EXISTS "${FTD3XX_WU_DIR}/FTD3XX.h")
++        set(USB_INCLUDE_DIRS "${FTD3XX_WU_DIR}")
++        set(USB_LIBRARIES "${FTD3XX_WU_DIR}/FTD3XXWU.lib" SetupAPI Winusb)
+     else()
+-        set(FTD3XX_LIB_DIR ${USB_INCLUDE_DIRS}/Win32)
+-    endif()
++        set(USB_INCLUDE_DIRS  ${THIS_SOURCE_DIR}/FTD3XXLibrary)
+ 
+-    #default is to use static libs
+-    option(FTD3XX_STATIC "Use static libs for FTD3XX" TRUE)
++        #library directory based on x64 vs x86
++        if (CMAKE_SIZEOF_VOID_P EQUAL 8)
++            set(FTD3XX_LIB_DIR ${USB_INCLUDE_DIRS}/x64)
++        else()
++            set(FTD3XX_LIB_DIR ${USB_INCLUDE_DIRS}/Win32)
++        endif()
+ 
+-    #when using static libs specify FTD3XX_STATIC
+-    if (FTD3XX_STATIC)
+-        set(USB_LIBRARIES ${FTD3XX_LIB_DIR}/Static/FTD3XX.lib SetupAPI)
+-        add_definitions(-DFTD3XX_STATIC)
++        #default is to use static libs
++        option(FTD3XX_STATIC "Use static libs for FTD3XX" TRUE)
+ 
+-    #when using dynamic libs install the dll to bin/
+-    else()
+-        set(USB_LIBRARIES ${FTD3XX_LIB_DIR}/FTD3XX.lib SetupAPI)
+-        install(FILES ${FTD3XX_LIB_DIR}/FTD3XX.dll DESTINATION bin)
++        #when using static libs specify FTD3XX_STATIC
++        if (FTD3XX_STATIC)
++            set(USB_LIBRARIES ${FTD3XX_LIB_DIR}/Static/FTD3XX.lib SetupAPI)
++            add_definitions(-DFTD3XX_STATIC)
++
++        #when using dynamic libs install the dll to bin/
++        else()
++            set(USB_LIBRARIES ${FTD3XX_LIB_DIR}/FTD3XX.lib SetupAPI)
++            install(FILES ${FTD3XX_LIB_DIR}/FTD3XX.dll DESTINATION bin)
++        endif()
+     endif()
+ 
+ elseif(UNIX)
+diff --git a/src/ConnectionFTDI/ConnectionFT601.cpp b/src/ConnectionFTDI/ConnectionFT601.cpp
+index a3884e0..a97600f 100644
+--- a/src/ConnectionFTDI/ConnectionFT601.cpp
++++ b/src/ConnectionFTDI/ConnectionFT601.cpp
+@@ -145,8 +145,20 @@ int ConnectionFT601::Open(const std::string &serial, int vid, int pid)
+     FT_AbortPipe(mFTHandle, ctrlRdEp);
+     FT_AbortPipe(mFTHandle, ctrlWrEp);
+     FT_AbortPipe(mFTHandle, streamWrEp);
+-    FT_SetStreamPipe(mFTHandle, FALSE, FALSE, ctrlRdEp, 64);
+-    FT_SetStreamPipe(mFTHandle, FALSE, FALSE, ctrlWrEp, 64);
++    FT_ClearStreamPipe(mFTHandle, FALSE, FALSE, ctrlRdEp);
++    FT_ClearStreamPipe(mFTHandle, FALSE, FALSE, ctrlWrEp);
++    FT_FlushPipe(mFTHandle, ctrlRdEp);
++
++    // Drain any stale 64-byte control response left in the FT601 RX FIFO from a previous session
++    FT_SetPipeTimeout(mFTHandle, ctrlRdEp, 20);
++    unsigned char drainBuf[64];
++    ULONG drained = 0;
++    for (int i = 0; i < 8; ++i)
++    {
++        if (FT_ReadPipe(mFTHandle, ctrlRdEp, drainBuf, sizeof(drainBuf), &drained, NULL) != FT_OK || drained == 0)
++            break;
++    }
++
+     FT_SetStreamPipe(mFTHandle, FALSE, FALSE, streamRdEp, sizeof(FPGA_DataPacket));
+     FT_SetStreamPipe(mFTHandle, FALSE, FALSE, streamWrEp, sizeof(FPGA_DataPacket));
+     FT_SetPipeTimeout(mFTHandle, ctrlWrEp, 500);
+@@ -252,7 +264,8 @@ int ConnectionFT601::ReinitPipe(unsigned char ep)
+ {
+     FT_AbortPipe(mFTHandle, ep);
+     FT_FlushPipe(mFTHandle, ep);
+-    FT_SetStreamPipe(mFTHandle, FALSE, FALSE, ep, 64);
++    if (ep == streamRdEp || ep == streamWrEp)
++        FT_SetStreamPipe(mFTHandle, FALSE, FALSE, ep, sizeof(FPGA_DataPacket));
+     return 0;
+ }
+ #endif
+@@ -272,33 +285,17 @@ int ConnectionFT601::Write(const unsigned char *buffer, const int length, int ti
+ 
+ #ifndef __unix__
+     ULONG ulBytesWrite = 0;
+-    FT_STATUS ftStatus = FT_OK;
+-    OVERLAPPED	vOverlapped = { 0 };
+-    FT_InitializeOverlapped(mFTHandle, &vOverlapped);
+-    ftStatus = FT_WritePipe(mFTHandle, ctrlWrEp, (unsigned char*)buffer, length, &ulBytesWrite, &vOverlapped);
+-    if (ftStatus != FT_IO_PENDING)
++    FT_SetPipeTimeout(mFTHandle, ctrlWrEp, static_cast<ULONG>(timeout_ms));
++    FT_STATUS ftStatus = FT_WritePipe(mFTHandle, ctrlWrEp, (unsigned char*)buffer, length, &ulBytesWrite, NULL);
++    if (ftStatus != FT_OK)
+     {
+-        FT_ReleaseOverlapped(mFTHandle, &vOverlapped);
++        lime::error("FT601 Write FT_WritePipe status=%lu bytes=%lu", ftStatus, ulBytesWrite);
+         ReinitPipe(ctrlWrEp);
+         return -1;
+     }
+-
+-    DWORD dwRet = WaitForSingleObject(vOverlapped.hEvent, timeout_ms);
+-    if (dwRet == WAIT_OBJECT_0 || dwRet == WAIT_TIMEOUT)
+-    {
+-        if (GetOverlappedResult(mFTHandle, &vOverlapped, &ulBytesWrite, FALSE) == FALSE)
+-        {
+-            ReinitPipe(ctrlWrEp);
+-            ulBytesWrite = -1;
+-        }
+-    }
+-    else
+-    {
+-        ReinitPipe(ctrlWrEp);
+-        ulBytesWrite = -1;
+-    }
+-    FT_ReleaseOverlapped(mFTHandle, &vOverlapped);
+-    return ulBytesWrite;
++    if (ulBytesWrite != static_cast<ULONG>(length))
++        lime::warning("FT601 Write short: %lu / %d", ulBytesWrite, length);
++    return static_cast<int>(ulBytesWrite);
+ #else
+     unsigned char* wbuffer = new unsigned char[length];
+     memcpy(wbuffer, buffer, length);
+@@ -326,33 +323,15 @@ int ConnectionFT601::Read(unsigned char *buffer, const int length, int timeout_m
+         return 0;
+ #ifndef __unix__
+     ULONG ulBytesRead = 0;
+-    FT_STATUS ftStatus = FT_OK;
+-    OVERLAPPED	vOverlapped = { 0 };
+-    FT_InitializeOverlapped(mFTHandle, &vOverlapped);
+-    ftStatus = FT_ReadPipe(mFTHandle, ctrlRdEp, buffer, length, &ulBytesRead, &vOverlapped);
+-    if (ftStatus != FT_IO_PENDING)
+-    {
+-        FT_ReleaseOverlapped(mFTHandle, &vOverlapped);
+-        ReinitPipe(ctrlRdEp);
+-        return -1;;
+-    }
+-
+-    DWORD dwRet = WaitForSingleObject(vOverlapped.hEvent, timeout_ms);
+-    if (dwRet == WAIT_OBJECT_0 || dwRet == WAIT_TIMEOUT)
+-    {
+-        if (GetOverlappedResult(mFTHandle, &vOverlapped, &ulBytesRead, FALSE)==FALSE)
+-        {
+-            ReinitPipe(ctrlRdEp);
+-            ulBytesRead = -1;
+-        }
+-    }
+-    else
++    FT_SetPipeTimeout(mFTHandle, ctrlRdEp, static_cast<ULONG>(timeout_ms));
++    FT_STATUS ftStatus = FT_ReadPipe(mFTHandle, ctrlRdEp, buffer, length, &ulBytesRead, NULL);
++    if (ftStatus != FT_OK)
+     {
++        lime::error("FT601 Read FT_ReadPipe(req=%d) status=%lu bytes=%lu", length, ftStatus, ulBytesRead);
+         ReinitPipe(ctrlRdEp);
+-        ulBytesRead = -1;
++        return -1;
+     }
+-    FT_ReleaseOverlapped(mFTHandle, &vOverlapped);
+-    return ulBytesRead;
++    return static_cast<int>(ulBytesRead);
+ #else
+     int actual = 0;
+     libusb_bulk_transfer(dev_handle, ctrlRdEp, buffer, len, &actual, timeout_ms);
+@@ -439,13 +418,20 @@ int ConnectionFT601::BeginDataReading(char *buffer, uint32_t length, int ep)
+     contexts[i].used = true;
+ 
+ #ifndef __unix__
++    contexts[i].syncDone = false;
++    contexts[i].syncBytes = 0;
+     FT_InitializeOverlapped(mFTHandle, &contexts[i].inOvLap);
+-	ULONG ulActual;
+-    FT_STATUS ftStatus = FT_OK;
+-    ftStatus = FT_ReadPipe(mFTHandle, streamRdEp, (unsigned char*)buffer, length, &ulActual, &contexts[i].inOvLap);
+-    if (ftStatus != FT_IO_PENDING)
++    ULONG ulActual = 0;
++    FT_STATUS ftStatus = FT_ReadPipe(mFTHandle, streamRdEp, (unsigned char*)buffer, length, &ulActual, &contexts[i].inOvLap);
++    if (ftStatus == FT_OK)
++    {
++        contexts[i].syncDone = true;
++        contexts[i].syncBytes = ulActual;
++    }
++    else if (ftStatus != FT_IO_PENDING)
+     {
+         lime::error("ERROR BEGIN DATA READING %d", ftStatus);
++        FT_ReleaseOverlapped(mFTHandle, &contexts[i].inOvLap);
+         contexts[i].used = false;
+         return -1;
+     }
+@@ -476,9 +462,10 @@ bool ConnectionFT601::WaitForReading(int contextHandle, unsigned int timeout_ms)
+     if(contextHandle >= 0 && contexts[contextHandle].used == true)
+     {
+ #ifndef __unix__
++        if (contexts[contextHandle].syncDone)
++            return true;
+         DWORD dwRet = WaitForSingleObject(contexts[contextHandle].inOvLap.hEvent, timeout_ms);
+-            if (dwRet == WAIT_OBJECT_0)
+-                return 1;
++        return (dwRet == WAIT_OBJECT_0);
+ #else
+         //blocking not to waste CPU
+         std::unique_lock<std::mutex> lck(contexts[contextHandle].transferLock);
+@@ -500,14 +487,19 @@ int ConnectionFT601::FinishDataReading(char *buffer, uint32_t length, int contex
+     if(contextHandle >= 0 && contexts[contextHandle].used == true)
+     {
+ #ifndef __unix__
+-	ULONG ulActualBytesTransferred;
+-        FT_STATUS ftStatus = FT_OK;
+-
+-        ftStatus = FT_GetOverlappedResult(mFTHandle, &contexts[contextHandle].inOvLap, &ulActualBytesTransferred, FALSE);
+-        if (ftStatus != FT_OK)
+-            length = 0;
++        ULONG ulActualBytesTransferred = 0;
++        if (contexts[contextHandle].syncDone)
++        {
++            length = contexts[contextHandle].syncBytes;
++        }
+         else
+-            length = ulActualBytesTransferred;
++        {
++            FT_STATUS ftStatus = FT_GetOverlappedResult(mFTHandle, &contexts[contextHandle].inOvLap, &ulActualBytesTransferred, FALSE);
++            if (ftStatus != FT_OK)
++                length = 0;
++            else
++                length = ulActualBytesTransferred;
++        }
+         FT_ReleaseOverlapped(mFTHandle, &contexts[contextHandle].inOvLap);
+         contexts[contextHandle].used = false;
+         return length;
+@@ -584,14 +576,21 @@ int ConnectionFT601::BeginDataSending(const char *buffer, uint32_t length, int e
+     contextsToSend[i].used = true;
+ 
+ #ifndef __unix__
+-	FT_STATUS ftStatus = FT_OK;
+-	ULONG ulActualBytesSend;
++    contextsToSend[i].syncDone = false;
++    contextsToSend[i].syncBytes = 0;
++    ULONG ulActualBytesSend = 0;
+     FT_InitializeOverlapped(mFTHandle, &contextsToSend[i].inOvLap);
+-	ftStatus = FT_WritePipe(mFTHandle, streamWrEp, (unsigned char*)buffer, length, &ulActualBytesSend, &contextsToSend[i].inOvLap);
+-	if (ftStatus != FT_IO_PENDING)
++    FT_STATUS ftStatus = FT_WritePipe(mFTHandle, streamWrEp, (unsigned char*)buffer, length, &ulActualBytesSend, &contextsToSend[i].inOvLap);
++    if (ftStatus == FT_OK)
++    {
++        contextsToSend[i].syncDone = true;
++        contextsToSend[i].syncBytes = ulActualBytesSend;
++    }
++    else if (ftStatus != FT_IO_PENDING)
+     {
+         lime::error("ERROR BEGIN DATA SENDING %d", ftStatus);
+-        contexts[i].used = false;
++        FT_ReleaseOverlapped(mFTHandle, &contextsToSend[i].inOvLap);
++        contextsToSend[i].used = false;
+         return -1;
+     }
+ #else
+@@ -621,9 +620,10 @@ bool ConnectionFT601::WaitForSending(int contextHandle, unsigned int timeout_ms)
+     if(contextHandle >= 0 && contextsToSend[contextHandle].used == true)
+     {
+ #ifndef __unix__
++        if (contextsToSend[contextHandle].syncDone)
++            return true;
+         DWORD dwRet = WaitForSingleObject(contextsToSend[contextHandle].inOvLap.hEvent, timeout_ms);
+-            if (dwRet == WAIT_OBJECT_0)
+-                return 1;
++        return (dwRet == WAIT_OBJECT_0);
+ #else
+         //blocking not to waste CPU
+         std::unique_lock<std::mutex> lck(contextsToSend[contextHandle].transferLock);
+@@ -645,16 +645,22 @@ int ConnectionFT601::FinishDataSending(const char *buffer, uint32_t length, int
+     if(contextHandle >= 0 && contextsToSend[contextHandle].used == true)
+     {
+ #ifndef __unix__
+-        ULONG ulActualBytesTransferred ;
+-        FT_STATUS ftStatus = FT_OK;
+-        ftStatus = FT_GetOverlappedResult(mFTHandle, &contextsToSend[contextHandle].inOvLap, &ulActualBytesTransferred, FALSE);
+-        if (ftStatus != FT_OK)
+-            length = 0;
++        ULONG ulActualBytesTransferred = 0;
++        if (contextsToSend[contextHandle].syncDone)
++        {
++            length = contextsToSend[contextHandle].syncBytes;
++        }
+         else
+-        length = ulActualBytesTransferred;
++        {
++            FT_STATUS ftStatus = FT_GetOverlappedResult(mFTHandle, &contextsToSend[contextHandle].inOvLap, &ulActualBytesTransferred, FALSE);
++            if (ftStatus != FT_OK)
++                length = 0;
++            else
++                length = ulActualBytesTransferred;
++        }
+         FT_ReleaseOverlapped(mFTHandle, &contextsToSend[contextHandle].inOvLap);
+-	    contextsToSend[contextHandle].used = false;
+-	    return length;
++        contextsToSend[contextHandle].used = false;
++        return length;
+ #else
+         length = contextsToSend[contextHandle].bytesXfered;
+         contextsToSend[contextHandle].used = false;
+diff --git a/src/ConnectionFTDI/ConnectionFT601.h b/src/ConnectionFTDI/ConnectionFT601.h
+index 75c57b5..cef9994 100644
+--- a/src/ConnectionFTDI/ConnectionFT601.h
++++ b/src/ConnectionFTDI/ConnectionFT601.h
+@@ -16,7 +16,7 @@
+ 
+ #ifndef __unix__
+ #include "windows.h"
+-#include "FTD3XXLibrary/FTD3XX.h"
++#include "FTD3XX.h"
+ #else
+ #include <libusb.h>
+ #include <mutex>
+@@ -54,6 +54,8 @@ public:
+ #ifndef __unix__
+         PUCHAR context;
+         OVERLAPPED inOvLap;
++        bool syncDone = false;
++        ULONG syncBytes = 0;
+ #else
+         libusb_transfer* transfer;
+         long bytesXfered;
